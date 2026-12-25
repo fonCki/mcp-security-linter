@@ -1,7 +1,26 @@
 const BaseAnalyzer = require('./base-analyzer');
-const path = require('path');
 
 const NAME = 'command-exec';
+
+// Methods whose result is a boolean, a number or otherwise carries nothing
+// of the receiver that could end up in a command line.
+const NON_PROPAGATING_METHODS = new Set([
+  'includes', 'startsWith', 'endsWith', 'indexOf', 'lastIndexOf', 'test',
+  'localeCompare', 'charCodeAt', 'codePointAt', 'search', 'has',
+  'hasOwnProperty', 'every', 'some', 'findIndex', 'push', 'unshift',
+  'forEach', 'isArray'
+]);
+
+// Helpers that return a string built from their arguments.
+const STRING_BUILDER_CALLS = new Set([
+  'String', 'format', 'util.format', 'String.raw',
+  'path.join', 'path.resolve', 'path.normalize',
+  'path.posix.join', 'path.win32.join'
+]);
+
+// Names that conventionally hold a RegExp, for `.exec()` calls on values
+// whose declaration is not visible in the file.
+const REGEX_NAME_PATTERN = /((^|_)re|regexp?|pattern|matcher)$/i;
 
 /**
  * MCP-Aware Command Execution Analyzer
@@ -18,16 +37,14 @@ class CommandExecAnalyzer extends BaseAnalyzer {
   constructor(options = {}) {
     super(NAME, options);
 
-    const globalConfig = options.globalConfig || {};
-    this.extensions = options.fileExtensions || globalConfig.fileExtensions || ['.js', '.cjs', '.mjs', '.ts', '.tsx', '.mts', '.cts', '.jsx'];
-    this.testPatterns = options.testFilePatterns || globalConfig.testFilePatterns || ['.test.', '.spec.', '__tests__'];
-
     // Execution sinks - functions that execute commands
     this.execSinks = new Set([
       'exec', 'execSync', 'spawn', 'spawnSync', 'execFile', 'execFileSync', 'fork',
       'eval', 'Function',
-      'execa', 'execaSync', 'execaCommand', 'execaCommandSync', '$'  // execa library
+      'execa', 'execaSync', 'execaCommand', 'execaCommandSync'  // execa library
     ]);
+    // `$` is only a sink when it is imported from zx or execa (see
+    // trackImportAliases); cheerio/jQuery style `$(selector)` is not.
 
     // Member expression sinks (object.method patterns)
     this.memberExecSinks = new Set([
@@ -63,8 +80,8 @@ class CommandExecAnalyzer extends BaseAnalyzer {
     ]);
   }
 
-  analyze(filePath, content) {
-    if (!this.shouldAnalyze(filePath)) {
+  analyze(filePath, content, context = {}) {
+    if (!this.shouldAnalyze(filePath, context)) {
       return [];
     }
 
@@ -200,6 +217,8 @@ class CommandExecAnalyzer extends BaseAnalyzer {
     const moduleAliases = new Set(['child_process', 'cp']);
     const templateTagAliases = new Set();
     const templateModuleAliases = new Set();
+    const regexVars = new Set();
+    const functionNames = new WeakMap();
 
     const state = {
       scopeStack: [new Map()],
@@ -208,6 +227,8 @@ class CommandExecAnalyzer extends BaseAnalyzer {
       moduleAliases,
       templateTagAliases,
       templateModuleAliases,
+      regexVars,
+      functionNames,
 
       getCurrentScope() {
         return this.scopeStack[this.scopeStack.length - 1];
@@ -263,72 +284,47 @@ class CommandExecAnalyzer extends BaseAnalyzer {
 
       FunctionDeclaration(node, st, c) {
         st.pushScope();
-        const funcName = node.id?.name;
-
-        // Check if params match MCP tainted names
-        node.params.forEach((param, index) => {
-          if (param.type === 'Identifier') {
-            // Check if this function received taint from a previous pass
-            if (existingFunctionTaints.has(funcName)) {
-              const taintedParams = existingFunctionTaints.get(funcName);
-              if (taintedParams.has(index)) {
-                st.taint(param.name, taintedParams.get(index));
-              }
-            }
-
-            // Mark MCP param names as tainted
-            if (st.mcpContext.isMCPServer && self.mcpTaintedParams.has(param.name)) {
-              st.taint(param.name, `mcp-param:${param.name}`);
-            }
-          } else if (param.type === 'ObjectPattern') {
-            // Handle destructured params: function foo({ command, args }) { ... }
-            self.handleDestructuredParam(param, st);
-          }
-        });
-
+        self.taintFunctionParams(node, node.id?.name, st, existingFunctionTaints);
         c(node.body, st);
         st.popScope();
       },
 
       ArrowFunctionExpression(node, st, c) {
         st.pushScope();
-
-        // Mark handler params as tainted
-        node.params.forEach((param, index) => {
-          if (param.type === 'Identifier') {
-            if (st.mcpContext.isMCPServer && self.mcpTaintedParams.has(param.name)) {
-              st.taint(param.name, `mcp-param:${param.name}`);
-            }
-          } else if (param.type === 'ObjectPattern') {
-            self.handleDestructuredParam(param, st);
-          }
-        });
-
+        self.taintFunctionParams(node, st.functionNames.get(node), st, existingFunctionTaints);
         c(node.body, st);
         st.popScope();
       },
 
       FunctionExpression(node, st, c) {
         st.pushScope();
-
-        node.params.forEach((param, index) => {
-          if (param.type === 'Identifier') {
-            if (st.mcpContext.isMCPServer && self.mcpTaintedParams.has(param.name)) {
-              st.taint(param.name, `mcp-param:${param.name}`);
-            }
-          } else if (param.type === 'ObjectPattern') {
-            self.handleDestructuredParam(param, st);
-          }
-        });
-
+        self.taintFunctionParams(node, st.functionNames.get(node) || node.id?.name, st, existingFunctionTaints);
         c(node.body, st);
         st.popScope();
+      },
+
+      // Class methods are registered as `this.<name>` so that a call such as
+      // this.runCommand(args.command) carries taint into the method body.
+      MethodDefinition(node, st, c) {
+        const methodName = self.getPropertyName(node.key);
+        if (methodName && node.value && !node.computed) {
+          st.functionNames.set(node.value, `this.${methodName}`);
+        }
+        c(node.value, st);
       },
 
       VariableDeclarator(node, st, c) {
         if (node.id.type === 'Identifier') {
           const varName = node.id.name;
           if (node.init) {
+            if (node.init.type === 'ArrowFunctionExpression' || node.init.type === 'FunctionExpression') {
+              // const run = (cmd) => exec(cmd) behaves like a named function
+              st.functionNames.set(node.init, varName);
+            }
+            if (self.isRegexValue(node.init)) {
+              st.regexVars.add(varName);
+            }
+
             const requiredSink = self.getRequiredExecSinkName(node.init);
             const requiredTemplateTag = self.getRequiredTemplateTagName(node.init);
             if (self.isRequireOf(node.init, 'child_process')) {
@@ -368,7 +364,7 @@ class CommandExecAnalyzer extends BaseAnalyzer {
         } else if (node.id.type === 'ObjectPattern' && node.init) {
           if (self.isRequireOf(node.init, 'child_process')) {
             self.trackObjectPatternExecAliases(node.id, st.execAliases);
-          } else if (self.isRequireOf(node.init, 'zx')) {
+          } else if (self.isRequireOf(node.init, 'zx') || self.isRequireOf(node.init, 'execa')) {
             self.trackObjectPatternTemplateTagAliases(node.id, st.templateTagAliases);
           }
 
@@ -401,14 +397,14 @@ class CommandExecAnalyzer extends BaseAnalyzer {
 
       CallExpression(node, st, c) {
         // Check for dangerous execution patterns
-        self.checkCallExpression(node, st.isTainted.bind(st), filePath, findings, content, st.mcpContext, st.execAliases, st.moduleAliases);
+        self.checkCallExpression(node, st.isTainted.bind(st), filePath, findings, content, st.mcpContext, st.execAliases, st.moduleAliases, st);
 
         // Check for env option in exec calls
         self.checkExecOptions(node, filePath, findings, st.mcpContext, st.execAliases, st.moduleAliases);
 
         // Track taint flow through function calls
-        if (node.callee.type === 'Identifier') {
-          const funcName = node.callee.name;
+        const funcName = self.getLocalCalleeName(node.callee);
+        if (funcName) {
           node.arguments.forEach((arg, index) => {
             const result = self.getTaintOrigin(arg, st.isTainted.bind(st));
             if (result) {
@@ -450,6 +446,81 @@ class CommandExecAnalyzer extends BaseAnalyzer {
     this.walkRecursiveAST(ast, state, visitors);
 
     return { findings, newFunctionTaints };
+  }
+
+  /**
+   * Taint the parameters of a function: MCP-style parameter names,
+   * destructured parameters, and parameters that received tainted values
+   * at a call site seen in an earlier pass (interprocedural flow).
+   */
+  taintFunctionParams(node, funcName, st, existingFunctionTaints) {
+    const callSiteTaints = funcName ? existingFunctionTaints.get(funcName) : null;
+
+    node.params.forEach((param, index) => {
+      // function f(cmd = 'ls') / (private cmd: string) in TypeScript
+      let target = param;
+      if (target.type === 'TSParameterProperty') target = target.parameter;
+      if (target.type === 'AssignmentPattern') target = target.left;
+
+      if (target.type === 'Identifier') {
+        if (callSiteTaints && callSiteTaints.has(index)) {
+          st.taint(target.name, callSiteTaints.get(index));
+        }
+
+        if (st.mcpContext.isMCPServer && this.mcpTaintedParams.has(target.name)) {
+          st.taint(target.name, `mcp-param:${target.name}`);
+        }
+      } else if (target.type === 'ObjectPattern') {
+        this.handleDestructuredParam(target, st);
+      }
+    });
+  }
+
+  /**
+   * Name under which a call is tracked for interprocedural taint:
+   * run(x) -> "run", this.run(x) -> "this.run".
+   */
+  getLocalCalleeName(callee) {
+    if (!callee) return null;
+    if (callee.type === 'Identifier') return callee.name;
+
+    if (callee.type === 'MemberExpression' && !callee.computed &&
+        callee.object?.type === 'ThisExpression') {
+      const prop = this.getPropertyName(callee.property);
+      return prop ? `this.${prop}` : null;
+    }
+
+    return null;
+  }
+
+  isRegexValue(node) {
+    if (!node) return false;
+    if (node.type === 'Literal' && (node.regex || node.value instanceof RegExp)) return true;
+    if ((node.type === 'NewExpression' || node.type === 'CallExpression') &&
+        node.callee?.type === 'Identifier' && node.callee.name === 'RegExp') {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * `.exec()` is also the RegExp matching method. Returns true when the
+   * receiver is a regular expression rather than a process API.
+   */
+  isRegexExecCall(callee, st, moduleAliases) {
+    if (this.getPropertyName(callee.property) !== 'exec') return false;
+
+    const object = callee.object;
+    if (this.isRegexValue(object)) return true;
+
+    let name = null;
+    if (object?.type === 'Identifier') name = object.name;
+    else if (object?.type === 'MemberExpression') name = this.getPropertyName(object.property);
+
+    if (!name || moduleAliases.has(name)) return false;
+    if (object.type === 'Identifier' && st?.regexVars?.has(name)) return true;
+
+    return REGEX_NAME_PATTERN.test(name);
   }
 
   /**
@@ -539,6 +610,16 @@ class CommandExecAnalyzer extends BaseAnalyzer {
           if (localName && importedName === '$') {
             st.templateTagAliases.add(localName);
           }
+        }
+      }
+      return;
+    }
+
+    if (source === 'execa') {
+      for (const specifier of node.specifiers || []) {
+        if (specifier.type !== 'ImportSpecifier') continue;
+        if (this.getPropertyName(specifier.imported) === '$' && specifier.local?.name) {
+          st.templateTagAliases.add(specifier.local.name);
         }
       }
       return;
@@ -713,6 +794,12 @@ class CommandExecAnalyzer extends BaseAnalyzer {
       return this.getTaintOrigin(node.expression, isTainted);
     }
 
+    if (node.type === 'AwaitExpression' ||
+        node.type === 'SpreadElement' ||
+        node.type === 'YieldExpression') {
+      return this.getTaintOrigin(node.argument, isTainted);
+    }
+
     if (node.type === 'Identifier') {
       const origin = isTainted(node.name);
       if (origin) return { origin, source: node };
@@ -720,6 +807,10 @@ class CommandExecAnalyzer extends BaseAnalyzer {
     }
 
     if (node.type === 'Literal') return null;
+
+    if (node.type === 'CallExpression') {
+      return this.getCallTaintOrigin(node, isTainted);
+    }
 
     // Check MCP arg access
     if (this.isMCPArgAccess(node)) {
@@ -775,6 +866,80 @@ class CommandExecAnalyzer extends BaseAnalyzer {
     return null;
   }
 
+  /**
+   * Taint carried by the result of a call: a method called on a tainted
+   * value (args.cmd.trim(), [..., args.x].join(' ')) and helpers that build
+   * a string from their arguments (String(x), path.join(a, x), a.concat(x)).
+   * Any other call is treated as returning a clean value.
+   */
+  getCallTaintOrigin(node, isTainted) {
+    const callee = node.callee;
+    if (!callee) return null;
+
+    if (callee.type === 'MemberExpression') {
+      const method = this.getPropertyName(callee.property);
+
+      if (!callee.computed && !NON_PROPAGATING_METHODS.has(method)) {
+        const receiverTaint = this.getTaintOrigin(callee.object, isTainted);
+        if (receiverTaint) return receiverTaint;
+      }
+
+      if (method === 'concat') {
+        return this.getFirstArgumentTaint(node, isTainted);
+      }
+    }
+
+    const name = this.getDottedName(callee);
+    if (name && STRING_BUILDER_CALLS.has(name)) {
+      return this.getFirstArgumentTaint(node, isTainted);
+    }
+
+    return null;
+  }
+
+  getFirstArgumentTaint(node, isTainted) {
+    for (const arg of node.arguments) {
+      const result = this.getTaintOrigin(arg, isTainted);
+      if (result) return result;
+    }
+    return null;
+  }
+
+  getDottedName(node) {
+    if (!node) return null;
+    if (node.type === 'Identifier') return node.name;
+    if (node.type === 'MemberExpression' && !node.computed) {
+      const object = this.getDottedName(node.object);
+      const prop = this.getPropertyName(node.property);
+      return object && prop ? `${object}.${prop}` : null;
+    }
+    return null;
+  }
+
+  /**
+   * Taint of one argument of an execution sink. In an options object the
+   * `env` entry is skipped when it only forwards process.env: that is the
+   * child's environment, not part of the command, and it is reported
+   * separately by the command-exec-env rule.
+   */
+  getSinkArgumentTaint(arg, isTainted) {
+    if (arg.type !== 'ObjectExpression') {
+      return this.getTaintOrigin(arg, isTainted);
+    }
+
+    for (const prop of arg.properties) {
+      if (prop.type !== 'Property') continue;
+
+      const result = this.getTaintOrigin(prop.value, isTainted);
+      if (!result) continue;
+      if (this.getPropertyName(prop.key) === 'env' && result.origin === 'process.env') continue;
+
+      return result;
+    }
+
+    return null;
+  }
+
   isDefinitelySafeExpression(node, isTainted) {
     if (!node) return false;
 
@@ -810,13 +975,20 @@ class CommandExecAnalyzer extends BaseAnalyzer {
     return false;
   }
 
-  checkCallExpression(node, isTainted, filePath, findings, content, mcpContext, execAliases = new Set(), moduleAliases = new Set()) {
+  checkCallExpression(node, isTainted, filePath, findings, content, mcpContext, execAliases = new Set(), moduleAliases = new Set(), st = null) {
     let functionName = '';
     let isExecSink = false;
+    const templateTagAliases = st?.templateTagAliases || new Set();
+    const templateModuleAliases = st?.templateModuleAliases || new Set();
 
     if (node.callee.type === 'Identifier') {
       functionName = node.callee.name;
-      isExecSink = this.execSinks.has(functionName) || execAliases.has(functionName);
+      isExecSink = this.execSinks.has(functionName) ||
+        execAliases.has(functionName) ||
+        templateTagAliases.has(functionName);
+    } else if (node.callee.type === 'MemberExpression' && this.isRegexExecCall(node.callee, st, moduleAliases)) {
+      // someRegex.exec(text) is pattern matching, not process execution
+      isExecSink = false;
     } else if (node.callee.type === 'MemberExpression') {
       const prop = this.getPropertyName(node.callee.property);
       const obj = node.callee.object?.name;
@@ -826,6 +998,7 @@ class CommandExecAnalyzer extends BaseAnalyzer {
         this.execSinks.has(prop) ||
         execAliases.has(prop) ||
         (moduleAliases.has(obj) && this.execSinks.has(prop)) ||
+        (prop === '$' && templateModuleAliases.has(obj)) ||
         /^(exec|execSync|spawn|spawnSync|eval)$/.test(prop);
     }
 
@@ -840,7 +1013,7 @@ class CommandExecAnalyzer extends BaseAnalyzer {
 
     if (isExecSink) {
       node.arguments.forEach((arg, index) => {
-        const result = this.getTaintOrigin(arg, isTainted);
+        const result = this.getSinkArgumentTaint(arg, isTainted);
         if (result) {
           this.reportFinding(filePath, arg, functionName, result.origin, findings, mcpContext);
         }
@@ -1033,12 +1206,6 @@ class CommandExecAnalyzer extends BaseAnalyzer {
     const severity = 'error';
 
     findings.push(this.createFinding(filePath, location.line, location.column, message, 'command-exec', severity));
-  }
-
-  shouldAnalyze(filePath) {
-    const ext = path.extname(filePath);
-    if (this.testPatterns.some(pattern => filePath.includes(pattern))) return false;
-    return this.extensions.includes(ext);
   }
 }
 

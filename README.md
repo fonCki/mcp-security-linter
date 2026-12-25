@@ -27,7 +27,7 @@ The paper (§4.3, Figure 2, Ref [20]) describes the JavaScript pipeline as built
 - `.js`, `.cjs`, `.mjs` files are parsed with **Acorn**, matching the architecture documented in the paper.
 - `.ts`, `.tsx`, `.mts`, `.cts`, and `.jsx` files are parsed with **`@typescript-eslint/typescript-estree`**, which closes the §7.3 limitation while leaving the JS path unchanged.
 
-Both parsers emit ESTree-shaped ASTs traversed by a single shared walker.
+Both parsers emit ESTree-shaped ASTs traversed by a single shared walker. A `.js` file that Acorn rejects (for example because it contains JSX) is retried with `typescript-estree` rather than skipped, and any file that still cannot be parsed is listed in a warning.
 
 ## Features
 
@@ -36,19 +36,21 @@ Both parsers emit ESTree-shaped ASTs traversed by a single shared walker.
 1.  **Dangerous Command Execution Detection**
     *   **Technique**: Recursive Taint Analysis
     *   **Detects**: Command injection via Node.js process APIs, `eval`, `new Function`, `vm.runInContext`, `execa`, and the `$` template tag from `zx`.
-    *   **Capabilities**: Tracks untrusted input (`process.env`, MCP arguments, function args) through variable assignments, aliases, string concatenation, and template literals.
-    *   **Safety**: Ignores safe hardcoded commands (e.g., `exec('ls -la')`).
+    *   **Capabilities**: Tracks untrusted input (`process.env`, MCP arguments, function args) through variable assignments, aliases, string concatenation, template literals, string methods (`args.cmd.trim()`, `[...].join(' ')`), local functions, arrow functions and class methods called through `this`.
+    *   **Safety**: Ignores safe hardcoded commands (e.g., `exec('ls -la')`), `RegExp.prototype.exec`, and `$` calls that do not come from `zx` or `execa` (cheerio, jQuery).
 
 2.  **Token Passthrough Detection**
     *   **Technique**: Iterative Taint Analysis (Fixpoint)
-    *   **Detects**: Sensitive data (API keys, secrets) passed to logging functions or external network requests.
-    *   **Capabilities**: Tracks secrets through complex data flows, including object/array wrapping and ternary operators.
+    *   **Detects**: Sensitive data (API keys, secrets) passed to logging functions (`console.*`, `logger.*`, `this.logger.*`, `log.*`, `process.stderr.write`) or external network requests.
+    *   **Capabilities**: Tracks secrets through complex data flows, including object/array wrapping, ternary operators, destructuring, `JSON.stringify` and sensitive properties such as `config.apiKey` or `req.headers.authorization`.
+    *   **Safety**: Names that only look sensitive are ignored: `author`, `maxTokens`, `tokenCount`, `hasToken`, `authUrl`, and well-known environment settings such as `PORT` or `NODE_ENV`.
     *   **Scope**: Respects variable scope and shadowing.
 
 3.  **Unauthenticated Endpoints Detection**
     *   **Technique**: Middleware Stack Simulation
     *   **Detects**: API endpoints exposed without authentication middleware.
-    *   **Capabilities**: Understands `app.use()` order, router mounting hierarchies, and route-specific middleware.
+    *   **Capabilities**: Understands `app.use()` order, path-scoped middleware (`app.use('/admin', requireAuth)`), router mounting hierarchies, and route-specific middleware.
+    *   **Safety**: HTTP client calls (`axios.get(url, config)`, `await client.post('/x', body)`), key-value lookups (`cache.get('key', fallback)`) and public endpoints such as `/health` or `/.well-known/*` are not reported.
 
 ### Planned Analyzers
 
@@ -83,6 +85,13 @@ Then run:
 mcp-lint .                              # Scan current directory
 mcp-lint src/ --format json             # Scan src/ with JSON output
 mcp-lint --config custom-config.json    # Use custom config
+mcp-lint --version                      # Print the installed version
+```
+
+Or run it once without installing:
+
+```bash
+npx mcp-security-linter .
 ```
 
 ### As a GitHub Action
@@ -112,7 +121,7 @@ jobs:
       security-events: write   # required to upload SARIF to GitHub Code Scanning
     steps:
       - uses: actions/checkout@v4
-      - uses: fonCki/mcp-security-linter@v1.6.0
+      - uses: fonCki/mcp-security-linter@v1
         id: lint
         with:
           path: '.'
@@ -124,6 +133,23 @@ jobs:
           sarif_file: ${{ steps.lint.outputs.sarif-file }}
           category: mcp-security
 ```
+
+`@v1` follows the latest 1.x release. To pin an exact version use a release tag such as `@v1.7.0`, or a commit SHA.
+
+| Input | Default | Description |
+|-------|---------|-------------|
+| `path` | `.` | File or directory to analyze |
+| `config` | `.mcp-lint.json` | Path to the configuration file |
+| `fail-on-warnings` | `false` | Fail the step when only warnings are found (errors always fail it) |
+| `output-format` | `sarif` | Additional report to write: `sarif`, `json` or `console` |
+
+| Output | Description |
+|--------|-------------|
+| `findings-count` | Number of findings |
+| `sarif-file` | Path of the SARIF report (always written) |
+| `results-file` | Path of the report in the requested `output-format` |
+
+The action installs its own runtime dependencies with `npm ci` when it runs and sets up Node.js 20 for the job.
 
 > **Note**: SARIF upload to GitHub Code Scanning requires either a public repository or GitHub Advanced Security enabled on private repos. Without it, the action still runs and reports findings as workflow annotations, but the SARIF upload step will fail.
 
@@ -163,7 +189,17 @@ node src/cli.js --format sarif --output results.sarif  # SARIF output
 node src/cli.js --config .mcp-lint.json   # Use custom config
 ```
 
-The CLI exits with status code `1` when findings are present, regardless of output format.
+Exit codes, regardless of output format:
+
+| Code | Meaning |
+|------|---------|
+| `0` | No findings |
+| `1` | Findings were reported |
+| `2` | The linter could not run: unknown option value, missing path, missing or invalid configuration file |
+
+Files that are found but cannot be analyzed (syntax errors, larger than `global.maxFileSize`, unreadable) are listed on stderr; they never abort the scan.
+
+Without `--config`, `.mcp-lint.json` is read from the current directory or, if it is not there, from the directory being scanned. A file named with `--config` must exist.
 
 ### Configuration
 

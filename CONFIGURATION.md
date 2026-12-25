@@ -17,10 +17,15 @@ MCP-SecLint supports JavaScript and TypeScript source analysis. The configuratio
 ### User config
 
 Create `.mcp-lint.json` in your project root, or pass a custom path:
-- CLI: `node src/cli.js --config custom-config.json`
+- CLI: `mcp-lint --config custom-config.json`
 - GitHub Action: `config: custom-config.json`
 
 Only specify settings you want to override.
+
+How the file is found:
+- Without `--config`, the CLI reads `.mcp-lint.json` from the current directory and, if there is none, from the directory being scanned. No configuration file is fine: the defaults are used.
+- A file named with `--config` must exist and contain a JSON object. Otherwise the CLI stops with exit code `2`.
+- The configuration is plain JSON data. It can only tune the analysis; it cannot load code.
 
 ## Configuration Schema
 
@@ -29,7 +34,7 @@ Only specify settings you want to override.
 ```json
 {
   "global": {
-    "fileExtensions": [".js", ".ts", ".jsx", ".tsx"],
+    "fileExtensions": [".js", ".cjs", ".mjs", ".ts", ".tsx", ".mts", ".cts", ".jsx"],
     "testFilePatterns": [".test.", ".spec.", "__tests__", "/tests/", "/test/"],
     "excludePatterns": [
       "**/node_modules/**",
@@ -38,25 +43,33 @@ Only specify settings you want to override.
       "**/tests/fixtures/**",
       "**/test/fixtures/**"
     ],
-    "defaultSeverity": "warning"
+    "defaultSeverity": "warning",
+    "maxFileSize": 2097152
   }
 }
 ```
 
 #### `fileExtensions`
 - **Type:** Array of strings
-- **Default:** `[".js", ".ts", ".jsx", ".tsx"]`
-- **Description:** JS/TS file extensions to scan. Other languages are not supported by the current analyzers.
+- **Default:** `[".js", ".cjs", ".mjs", ".ts", ".tsx", ".mts", ".cts", ".jsx"]`
+- **Description:** JS/TS file extensions to scan. Other languages are not supported by the current analyzers. Each entry is a dot followed by letters, digits, `_`, `+` or `-`; anything else is ignored.
 
 #### `testFilePatterns`
 - **Type:** Array of strings
 - **Default:** `[".test.", ".spec.", "__tests__", "/tests/", "/test/"]`
-- **Description:** Substrings used to identify test files that analyzers should skip.
+- **Description:** Substrings used to identify test files that analyzers should skip. They are matched against the file path relative to the scanned directory, with a leading `/` and forward slashes (for example `/tests/unit/a.js`), so `/tests/` matches a top-level `tests` directory and the location of the checkout on disk does not matter. A file passed to the CLI directly is always analyzed.
 
 #### `excludePatterns`
 - **Type:** Array of glob patterns
 - **Default:** excludes dependency, build, VCS, IDE, fixture, and lockfile paths
-- **Description:** Files or directories to exclude from scanning.
+- **Description:** Files or directories to exclude from scanning. Patterns are matched relative to the scanned directory.
+
+#### `maxFileSize`
+- **Type:** Number (bytes)
+- **Default:** `2097152` (2 MiB)
+- **Description:** Files larger than this are skipped and listed in a warning. Hand-written source files are far below the limit; it keeps generated bundles and binary blobs with a `.js` extension from slowing down or exhausting the scan. Use `0` to disable the limit.
+
+Symbolic links that point outside the scanned directory are never followed.
 
 #### `defaultSeverity`
 - **Type:** `"error"`, `"warning"`, or `"info"`
@@ -90,6 +103,21 @@ Built-in analyzers:
 - `command-exec`
 - `token-passthrough`
 - `unauthenticated-endpoints`
+
+#### `customAuthPatterns` (`unauthenticated-endpoints` only)
+- **Type:** Array of strings
+- **Default:** none
+- **Description:** Extra names (or parts of names) of your authentication middleware, matched as case-insensitive substrings. A route that uses a matching middleware is treated as protected. The built-in patterns already cover names containing `auth`, `passport`, `jwt`, `bearer`, `token`, `session`, `protect`, `guard`, `verify`, `login`, `signin` and `admin`. Entries are plain text, not regular expressions.
+
+```json
+{
+  "analyzers": {
+    "unauthenticated-endpoints": {
+      "customAuthPatterns": ["ensureMember", "requireApiKey"]
+    }
+  }
+}
+```
 
 ## Examples
 
@@ -172,6 +200,11 @@ Merge rules:
 ### "No files found to scan"
 - Check that `global.fileExtensions` includes your JS/TS file extension.
 - Check that `global.excludePatterns` is not excluding your source directory.
+
+### "N file(s) were not analyzed"
+- `could not be parsed`: the file has a syntax error or uses syntax the parsers do not support.
+- `larger than ... bytes`: raise `global.maxFileSize`, or exclude the generated file.
+- `could not be read`: check the file permissions.
 
 ### "Test files are being scanned"
 - Add patterns to `global.testFilePatterns` or analyzer-specific `testFilePatterns`.

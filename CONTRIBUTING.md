@@ -15,8 +15,8 @@ For non-trivial changes, please open an issue first to discuss the approach befo
 
 1. Create a new file in `src/analyzers/`
 2. Extend the `BaseAnalyzer` class
-3. Implement the `analyze(filePath, content)` method
-4. Add tests in `tests/unit/`
+3. Implement the `analyze(filePath, content, context)` method
+4. Add tests in `tests/analyzers/`
 
 ### Example Analyzer
 
@@ -28,7 +28,10 @@ class MyAnalyzer extends BaseAnalyzer {
     super('my-analyzer', options);
   }
 
-  analyze(filePath, content) {
+  analyze(filePath, content, context = {}) {
+    // Skips test files and extensions the analyzer does not handle
+    if (!this.shouldAnalyze(filePath, context)) return [];
+
     const findings = [];
 
     // Your analysis logic here

@@ -134,7 +134,7 @@ jobs:
           category: mcp-security
 ```
 
-`@v1` follows the latest 1.x release. To pin an exact version use a release tag such as `@v1.7.0`, or a commit SHA.
+`@v1` follows the latest 1.x release. To pin an exact version use a release tag such as `@v1.7.1`, or a commit SHA.
 
 | Input | Default | Description |
 |-------|---------|-------------|

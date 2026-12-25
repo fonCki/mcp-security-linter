@@ -6,6 +6,15 @@ The IWSPA '26 paper artifact is **v1.4.2**. Releases after that may include
 post-paper maintenance fixes; pin to `npx mcp-security-linter@1.4.2` when
 reproducing the paper's ecosystem scan.
 
+## [1.7.1] - 2026-12-25
+
+Release-process change only; the linter itself is identical to 1.7.0.
+
+- The npm publish workflow now uses npm trusted publishing: it
+  authenticates with the workflow's GitHub OIDC identity, so no npm token
+  is stored in the repository. Packages published this way carry a
+  provenance statement.
+
 ## [1.7.0] - 2026-12-25
 
 Accuracy and robustness release. Each analyzer reports fewer false

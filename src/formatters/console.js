@@ -26,6 +26,20 @@ function colorize(text, color) {
   return `${color}${text}${colors.reset}`;
 }
 
+// File names and messages contain text taken from the scanned repository
+// (paths, identifiers, route strings). Control characters are shown in an
+// escaped form so that such text cannot move the cursor, recolor the
+// terminal or start a new output line (which a CI runner could read as a
+// workflow command).
+function printable(value) {
+  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, char => {
+    const code = char.charCodeAt(0);
+    return code <= 0xff
+      ? `\\x${code.toString(16).padStart(2, '0')}`
+      : `\\u${code.toString(16).padStart(4, '0')}`;
+  });
+}
+
 function format(findings) {
   if (findings.length === 0) {
     const successMsg = colorize('✓', colors.green) + ' No security issues found';
@@ -33,7 +47,7 @@ function format(findings) {
   }
 
   let output = '';
-  const groupedByFile = {};
+  const groupedByFile = Object.create(null);
   let errorCount = 0;
   let warningCount = 0;
 
@@ -51,12 +65,12 @@ function format(findings) {
 
   // Output findings grouped by file
   Object.keys(groupedByFile).forEach(file => {
-    output += '\n' + colorize(file, colors.cyan) + '\n';
+    output += '\n' + colorize(printable(file), colors.cyan) + '\n';
 
     groupedByFile[file].forEach(finding => {
       const level = finding.level.toUpperCase();
       const position = colorize(`${finding.location.line}:${finding.location.column}`, colors.dim);
-      const ruleId = colorize(`[${finding.ruleId}]`, colors.gray);
+      const ruleId = colorize(`[${printable(finding.ruleId)}]`, colors.gray);
 
       let levelFormatted;
       if (finding.level === 'error') {
@@ -67,7 +81,7 @@ function format(findings) {
         levelFormatted = colorize('ℹ NOTE   ', colors.blue + colors.bold);
       }
 
-      output += `  ${position} ${levelFormatted} ${finding.message} ${ruleId}\n`;
+      output += `  ${position} ${levelFormatted} ${printable(finding.message)} ${ruleId}\n`;
     });
   });
 
@@ -91,4 +105,4 @@ function format(findings) {
   return output;
 }
 
-module.exports = { format };
+module.exports = { format, printable };

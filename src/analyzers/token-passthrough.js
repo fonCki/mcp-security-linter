@@ -1,5 +1,4 @@
 const BaseAnalyzer = require('./base-analyzer');
-const path = require('path');
 
 const NAME = 'token-passthrough';
 
@@ -14,17 +13,45 @@ const SENSITIVE_VAR_PATTERNS = [
     /private_?key/i
 ];
 
+// Names that contain one of the words above but describe something that is
+// not a secret: a person (author), a count or limit of LLM tokens
+// (maxTokens, tokenCount), a tokenizer, a boolean flag (hasToken,
+// isAuthenticated) or metadata about a credential (authUrl, tokenType).
+const NON_SECRET_WORDS = /authors?(?![a-z])|authored|authoring|tokeni[sz](e|er|ers|ed|ing|ation)(?![a-z])|(un)?authenticated|(un)?authori[sz]ed/g;
+const TOKEN_QUANTITY_PATTERNS = [
+    /^(max|min|num|n|total|input|output|prompt|completion|cached|reasoning|used|remaining|available)_?tokens?(?![a-z])/i,
+    /tokens?_?(count|limit|usage|budget|length|size|used|total|max|min|per|estimate|window)/i
+];
+const BOOLEAN_PREFIX = /^(has|is|should|use|uses|enable|enabled|disable|disabled|require|requires|need|needs|with|without|skip|allow|allows|can|did|was|no)(_|[A-Z])/;
+const METADATA_SUFFIX = /(_|[a-z])(type|url|uri|endpoint|path|file|filename|dir|expiry|expires|expiration|expires_?at|expires_?in|ttl|length|count|limit|mode|method|provider|error|errors|required|enabled|status|field|label|prefix|schema|header_?name|env_?(var|name))$/i;
+
+// Environment variables that are routinely logged and never hold a secret.
+const NON_SECRET_ENV_NAMES = new Set([
+    'NODE_ENV', 'PORT', 'HOST', 'HOSTNAME', 'HOME', 'PATH', 'PWD', 'USER',
+    'USERNAME', 'LOGNAME', 'SHELL', 'TERM', 'LANG', 'LANGUAGE', 'TZ', 'CI',
+    'DEBUG', 'LOG_LEVEL', 'LOGLEVEL', 'TMPDIR', 'TEMP', 'TMP', 'EDITOR',
+    'NODE_OPTIONS', 'NODE_VERSION', 'NODE_PATH', 'VERBOSE', 'ENV',
+    'ENVIRONMENT', 'APP_ENV', 'OS', 'PLATFORM'
+]);
+const NON_SECRET_ENV_SUFFIX = /_(PORT|HOST|HOSTNAME|ENV|ENVIRONMENT|LEVEL|DIR|DIRECTORY|PATH|TIMEOUT|MODE|REGION|VERSION|ENABLED|DISABLED|DEBUG|VERBOSE|NAME|TRANSPORT|INTERVAL|RETRIES|SIZE|LIMIT|ENDPOINT|ORIGIN|DOMAIN|MODEL|FORMAT|LOCALE|BRANCH)$/;
+// Addresses of a service. Connection strings such as DATABASE_URL are not
+// in this list: they usually embed a password.
+const NON_SECRET_ENV_URL = /(^|_)(BASE|API|SERVER|APP|PUBLIC|SITE|CALLBACK|REDIRECT|ISSUER)_?(URL|URI)$/;
+
+const LOGGING_SINKS = [
+    /(^|\.)console\.(log|info|warn|error|debug|trace|dir|table)$/,
+    /logger\./i,
+    /(^|\.)log\.(log|info|warn|warning|error|debug|trace|fatal|verbose|silly)$/,
+    /^process\.(stdout|stderr)\.write$/
+];
+
 class TokenPassthroughAnalyzer extends BaseAnalyzer {
     constructor(options = {}) {
         super(NAME, options);
-
-        const globalConfig = options.globalConfig || {};
-        this.extensions = options.fileExtensions || globalConfig.fileExtensions || ['.js', '.cjs', '.mjs', '.ts', '.tsx', '.mts', '.cts', '.jsx'];
-        this.testPatterns = options.testFilePatterns || globalConfig.testFilePatterns || ['.test.', '.spec.', '__tests__'];
     }
 
-    analyze(filePath, content) {
-        if (!this.shouldAnalyze(filePath)) {
+    analyze(filePath, content, context = {}) {
+        if (!this.shouldAnalyze(filePath, context)) {
             return [];
         }
 
@@ -116,7 +143,7 @@ class TokenPassthroughAnalyzer extends BaseAnalyzer {
         const visitors = {
             FunctionDeclaration(node, st, c) {
                 st.pushScope();
-                const funcName = node.id.name;
+                const funcName = node.id?.name;
 
                 if (existingFunctionTaints.has(funcName)) {
                     const taintedParams = existingFunctionTaints.get(funcName);
@@ -127,11 +154,7 @@ class TokenPassthroughAnalyzer extends BaseAnalyzer {
                     });
                 }
 
-                node.params.forEach(param => {
-                    if (param.type === 'Identifier' && self.isSensitiveName(param.name)) {
-                        st.taint(param.name, param.name);
-                    }
-                });
+                node.params.forEach(param => self.taintSensitiveBinding(param, st));
 
                 c(node.body, st);
                 st.popScope();
@@ -139,22 +162,14 @@ class TokenPassthroughAnalyzer extends BaseAnalyzer {
 
             ArrowFunctionExpression(node, st, c) {
                 st.pushScope();
-                node.params.forEach(param => {
-                    if (param.type === 'Identifier' && self.isSensitiveName(param.name)) {
-                        st.taint(param.name, param.name);
-                    }
-                });
+                node.params.forEach(param => self.taintSensitiveBinding(param, st));
                 c(node.body, st);
                 st.popScope();
             },
 
             FunctionExpression(node, st, c) {
                 st.pushScope();
-                node.params.forEach(param => {
-                    if (param.type === 'Identifier' && self.isSensitiveName(param.name)) {
-                        st.taint(param.name, param.name);
-                    }
-                });
+                node.params.forEach(param => self.taintSensitiveBinding(param, st));
                 c(node.body, st);
                 st.popScope();
             },
@@ -172,6 +187,9 @@ class TokenPassthroughAnalyzer extends BaseAnalyzer {
                             if (result) st.taint(varName, result.origin);
                         }
                     }
+                } else if (node.id.type === 'ObjectPattern') {
+                    // const { apiKey, token: t } = config
+                    self.taintSensitiveBinding(node.id, st);
                 }
                 if (node.init) c(node.init, st);
             },
@@ -216,15 +234,90 @@ class TokenPassthroughAnalyzer extends BaseAnalyzer {
         return { findings, newFunctionTaints };
     }
 
+    /**
+     * True for a read of the environment that may hold a secret:
+     * process.env itself, process.env[dynamic], and process.env.NAME unless
+     * NAME is a well-known non-secret setting such as PORT or NODE_ENV.
+     */
     isProcessEnv(node) {
-        if (node.type === 'MemberExpression') {
-            if (node.object.type === 'MemberExpression' &&
-                node.object.object.name === 'process' &&
-                node.object.property.name === 'env') {
-                return true;
+        if (!node || node.type !== 'MemberExpression') return false;
+
+        const isEnvObject = candidate => candidate &&
+            candidate.type === 'MemberExpression' &&
+            candidate.object && candidate.object.name === 'process' &&
+            this.getPropertyName(candidate.property) === 'env';
+
+        if (isEnvObject(node)) return true;
+        if (!isEnvObject(node.object)) return false;
+
+        let envName = null;
+        if (!node.computed && node.property.type === 'Identifier') envName = node.property.name;
+        else if (node.property.type === 'Literal' && typeof node.property.value === 'string') envName = node.property.value;
+
+        if (envName === null) return true;
+        return !this.isNonSecretEnvName(envName);
+    }
+
+    isNonSecretEnvName(name) {
+        if (SENSITIVE_VAR_PATTERNS.some(pattern => pattern.test(name))) return false;
+        const upper = name.toUpperCase();
+        return NON_SECRET_ENV_NAMES.has(upper) ||
+            NON_SECRET_ENV_SUFFIX.test(upper) ||
+            NON_SECRET_ENV_URL.test(upper) ||
+            upper.startsWith('NPM_');
+    }
+
+    getPropertyName(node) {
+        if (!node) return null;
+        if (node.type === 'Identifier') return node.name;
+        if (node.type === 'Literal') return node.value;
+        return null;
+    }
+
+    getDottedName(node) {
+        if (!node) return null;
+        if (node.type === 'Identifier') return node.name;
+        if (node.type === 'ThisExpression') return 'this';
+        if (node.type === 'MemberExpression' && !node.computed) {
+            const object = this.getDottedName(node.object);
+            const prop = this.getPropertyName(node.property);
+            return object && prop ? `${object}.${prop}` : null;
+        }
+        return null;
+    }
+
+    /**
+     * Taint the sensitive names bound by a parameter or declaration target:
+     * a plain identifier, a default value, or an object pattern such as
+     * { apiKey, token: t = '' }.
+     */
+    taintSensitiveBinding(target, st) {
+        if (!target) return;
+
+        if (target.type === 'TSParameterProperty') return this.taintSensitiveBinding(target.parameter, st);
+        if (target.type === 'AssignmentPattern') return this.taintSensitiveBinding(target.left, st);
+
+        if (target.type === 'Identifier') {
+            if (this.isSensitiveName(target.name)) st.taint(target.name, target.name);
+            return;
+        }
+
+        if (target.type === 'ObjectPattern') {
+            for (const prop of target.properties) {
+                if (prop.type !== 'Property') continue;
+
+                let value = prop.value;
+                if (value && value.type === 'AssignmentPattern') value = value.left;
+
+                if (value && value.type === 'Identifier') {
+                    const keyName = prop.computed ? null : this.getPropertyName(prop.key);
+                    if (this.isSensitiveName(value.name)) st.taint(value.name, value.name);
+                    else if (typeof keyName === 'string' && this.isSensitiveName(keyName)) st.taint(value.name, keyName);
+                } else {
+                    this.taintSensitiveBinding(value, st);
+                }
             }
         }
-        return false;
     }
 
     // Returns { origin: string, source: Node } or null
@@ -236,6 +329,10 @@ class TokenPassthroughAnalyzer extends BaseAnalyzer {
             node.type === 'TSNonNullExpression' ||
             node.type === 'ChainExpression') {
             return this.getTaintOrigin(node.expression, isTainted);
+        }
+
+        if (node.type === 'AwaitExpression' || node.type === 'SpreadElement') {
+            return this.getTaintOrigin(node.argument, isTainted);
         }
 
         if (node.type === 'Identifier') {
@@ -250,7 +347,16 @@ class TokenPassthroughAnalyzer extends BaseAnalyzer {
             return this.getTaintOrigin(node.consequent, isTainted) || this.getTaintOrigin(node.alternate, isTainted);
         }
 
-        if (node.type === 'BinaryExpression') {
+        // JSON.stringify(value) and String(value) keep the secret readable
+        if (node.type === 'CallExpression') {
+            const callee = this.getDottedName(node.callee);
+            if (callee === 'JSON.stringify' || callee === 'String') {
+                return this.getTaintOrigin(node.arguments[0], isTainted);
+            }
+            return null;
+        }
+
+        if (node.type === 'BinaryExpression' || node.type === 'LogicalExpression') {
             return this.getTaintOrigin(node.left, isTainted) || this.getTaintOrigin(node.right, isTainted);
         }
 
@@ -280,6 +386,16 @@ class TokenPassthroughAnalyzer extends BaseAnalyzer {
         }
 
         if (this.isProcessEnv(node)) return { origin: 'process.env', source: node };
+
+        // config.apiKey, req.headers.authorization, user['password']
+        if (node.type === 'MemberExpression') {
+            const prop = node.computed && node.property.type !== 'Literal'
+                ? null
+                : this.getPropertyName(node.property);
+            if (typeof prop === 'string' && this.isSensitiveName(prop)) {
+                return { origin: prop, source: node.property.type === 'Identifier' ? node.property : null };
+            }
+        }
 
         return null;
     }
@@ -316,7 +432,13 @@ class TokenPassthroughAnalyzer extends BaseAnalyzer {
     }
 
     isSensitiveName(name) {
-        return SENSITIVE_VAR_PATTERNS.some(pattern => pattern.test(name));
+        if (typeof name !== 'string') return false;
+        if (BOOLEAN_PREFIX.test(name)) return false;
+        if (TOKEN_QUANTITY_PATTERNS.some(pattern => pattern.test(name))) return false;
+        if (METADATA_SUFFIX.test(name)) return false;
+
+        const candidate = name.replace(NON_SECRET_WORDS, '');
+        return SENSITIVE_VAR_PATTERNS.some(pattern => pattern.test(candidate));
     }
 
     checkCallExpression(node, isTainted, filePath, findings, content) {
@@ -324,13 +446,18 @@ class TokenPassthroughAnalyzer extends BaseAnalyzer {
         if (node.callee.type === 'Identifier') {
             functionName = node.callee.name;
         } else if (node.callee.type === 'MemberExpression') {
-            const prop = node.callee.property.name;
+            const prop = this.getPropertyName(node.callee.property);
             const obj = node.callee.object.name;
-            functionName = obj ? `${obj}.${prop}` : prop;
+            functionName = obj ? `${obj}.${prop}` : (prop || '');
         }
 
-        const isDefiniteSink = /console\.(log|info|warn|error|debug)/.test(functionName) || /logger\./.test(functionName);
+        // Logging calls are matched on the full dotted name so that
+        // this.logger.info(...) and ctx.log.error(...) are recognized.
+        const dottedName = this.getDottedName(node.callee) || functionName;
+        const isDefiniteSink = LOGGING_SINKS.some(pattern => pattern.test(dottedName)) ||
+            /console\.(log|info|warn|error|debug)/.test(functionName) || /logger\./.test(functionName);
         const isNetworkSink = /fetch|axios|http\.get|http\.post|request/.test(functionName);
+        if (isDefiniteSink) functionName = dottedName;
 
         if (isDefiniteSink || isNetworkSink) {
             node.arguments.forEach(arg => {
@@ -366,12 +493,6 @@ class TokenPassthroughAnalyzer extends BaseAnalyzer {
         }
 
         findings.push(this.createFinding(filePath, location.line, location.column, message, 'token-passthrough', severity));
-    }
-
-    shouldAnalyze(filePath) {
-        const ext = path.extname(filePath);
-        if (this.testPatterns.some(pattern => filePath.includes(pattern))) return false;
-        return this.extensions.includes(ext);
     }
 }
 

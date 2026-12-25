@@ -31,7 +31,8 @@
       "/tests/",
       "/test/"
     ],
-    "defaultSeverity": "warning"
+    "defaultSeverity": "warning",
+    "maxFileSize": 2097152
   },
   "analyzers": {
     "command-exec": {

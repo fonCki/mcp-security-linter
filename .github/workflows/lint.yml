@@ -7,7 +7,43 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+# Jobs get a read-only token unless they ask for more.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  test:
+    name: Tests (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['20', '22']
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Check the published file list
+        run: npm pack --dry-run
+
   security-lint:
     runs-on: ubuntu-latest
     permissions:
@@ -16,10 +52,12 @@ jobs:
       pull-requests: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '20'
           cache: 'npm'
@@ -34,15 +72,16 @@ jobs:
           INPUT_FAIL_ON_WARNINGS: 'true'
 
       - name: Upload SARIF results
-        if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        # Pull requests from forks get a read-only token and cannot upload.
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3.39.7
         with:
           sarif_file: mcp-security-results.sarif
           category: mcp-security
 
       - name: Comment PR
-        if: github.event_name == 'pull_request' && failure()
-        uses: actions/github-script@v6
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             github.rest.issues.createComment({
@@ -51,3 +90,45 @@ jobs:
               repo: context.repo.repo,
               body: 'MCP Security issues detected. Check the annotations for details.'
             })
+
+  # Runs the composite action exactly as a consumer would (uses: owner/repo@ref),
+  # including its own dependency installation.
+  action-self-test:
+    name: Action self-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Scan the sources (no findings expected)
+        id: clean
+        uses: ./
+        with:
+          path: src
+
+      - name: Scan the vulnerable demo file (findings expected)
+        id: vulnerable
+        continue-on-error: true
+        uses: ./
+        with:
+          path: demo-vulnerable.js
+          output-format: json
+
+      - name: Check the action results
+        env:
+          CLEAN_COUNT: ${{ steps.clean.outputs.findings-count }}
+          CLEAN_SARIF: ${{ steps.clean.outputs.sarif-file }}
+          VULNERABLE_OUTCOME: ${{ steps.vulnerable.outcome }}
+          VULNERABLE_COUNT: ${{ steps.vulnerable.outputs.findings-count }}
+          VULNERABLE_RESULTS: ${{ steps.vulnerable.outputs.results-file }}
+        run: |
+          set -euo pipefail
+          test "$CLEAN_COUNT" = "0"
+          test "$CLEAN_SARIF" = "mcp-security-results.sarif"
+          test "$VULNERABLE_OUTCOME" = "failure"
+          test "$VULNERABLE_COUNT" = "2"
+          test "$VULNERABLE_RESULTS" = "mcp-security-results.json"
+          node -e "const r = require('./mcp-security-results.json'); if (r.summary.total !== 2) process.exit(1)"
+          node -e "const r = require('./mcp-security-results.sarif'); if (r.runs[0].results.length !== 2) process.exit(1)"

@@ -130,5 +130,5 @@ jobs:
           test "$VULNERABLE_OUTCOME" = "failure"
           test "$VULNERABLE_COUNT" = "2"
           test "$VULNERABLE_RESULTS" = "mcp-security-results.json"
-          node -e "const r = require('./mcp-security-results.json'); if (r.summary.total !== 2) process.exit(1)"
-          node -e "const r = require('./mcp-security-results.sarif'); if (r.runs[0].results.length !== 2) process.exit(1)"
+          node -e "const r = JSON.parse(fs.readFileSync('mcp-security-results.json', 'utf8')); if (r.summary.total !== 2) process.exit(1)"
+          node -e "const r = JSON.parse(fs.readFileSync('mcp-security-results.sarif', 'utf8')); if (r.runs[0].results.length !== 2) process.exit(1)"

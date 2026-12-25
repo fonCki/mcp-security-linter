@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write   # npm provenance statement
+      id-token: write   # npm trusted publishing and provenance
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -57,8 +57,12 @@ jobs:
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Trusted publishing: npm accepts this workflow's OIDC identity, so no
+      # token is stored anywhere. It needs npm 11.5.1 or newer.
+      - name: Update npm
+        if: steps.version.outputs.publish == 'true'
+        run: npm install -g npm@11
+
       - name: Publish
         if: steps.version.outputs.publish == 'true'
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
